@@ -5,8 +5,8 @@ use bytes::Bytes;
 use log::warn;
 use parking_lot::RwLock;
 use slatedb_common::DbRand;
-use std::collections::{HashMap, HashSet, VecDeque};
-use std::ops::RangeBounds;
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::ops::{Bound, RangeBounds};
 use std::sync::Arc;
 use uuid::Uuid;
 
@@ -32,7 +32,8 @@ pub(crate) struct TransactionState {
     committed_seq: Option<u64>,
     /// The write keys of the transaction for write-write conflict detection.
     /// Used in both Snapshot Isolation and Serializable Snapshot Isolation.
-    write_keys: HashSet<Bytes>,
+    /// The keys are in order, so a read range finds the keys it holds by one seek.
+    write_keys: BTreeSet<Bytes>,
     /// The read keys of the transaction for read-write conflict detection.
     /// Only used in Serializable Snapshot Isolation mode.
     read_keys: HashSet<Bytes>,
@@ -120,7 +121,7 @@ impl TransactionManager {
             TransactionState {
                 started_seq: seq,
                 committed_seq: None,
-                write_keys: HashSet::new(),
+                write_keys: BTreeSet::new(),
                 read_keys: HashSet::new(),
                 read_ranges: Vec::new(),
             },
@@ -134,7 +135,7 @@ impl TransactionManager {
         let txn_state = TransactionState {
             started_seq: seq,
             committed_seq: None,
-            write_keys: HashSet::new(),
+            write_keys: BTreeSet::new(),
             read_keys: HashSet::new(),
             read_ranges: Vec::new(),
         };
@@ -249,7 +250,7 @@ impl TransactionManager {
         inner.track_recent_committed_state(TransactionState {
             started_seq: committed_seq,
             committed_seq: Some(committed_seq),
-            write_keys: keys.clone(),
+            write_keys: keys.iter().cloned().collect(),
             read_keys: HashSet::new(),
             read_ranges: Vec::new(),
         });
@@ -319,7 +320,7 @@ impl TransactionManagerInner {
         }
     }
 
-    fn has_write_write_conflict(&self, write_keys: &HashSet<Bytes>, started_seq: u64) -> bool {
+    fn has_write_write_conflict(&self, write_keys: &BTreeSet<Bytes>, started_seq: u64) -> bool {
         // If the current transaction has no write operations, there's no write-write conflict
         if write_keys.is_empty() {
             return false;
@@ -368,26 +369,44 @@ impl TransactionManagerInner {
             if other_committed_seq > started_seq {
                 // Check if any of the current transaction's read keys were written by
                 // the committed transaction.
-                if !read_keys.is_disjoint(&committed_txn.write_keys) {
+                if shares_key(read_keys, &committed_txn.write_keys) {
                     return true;
                 }
 
                 // Check if any of the current transaction's read ranges overlap with
                 // committed transaction write keys.
-                for read_range in &read_ranges {
-                    if committed_txn
-                        .write_keys
-                        .iter()
-                        .any(|write_key| read_range.contains(write_key))
-                    {
-                        return true;
-                    }
+                if read_ranges
+                    .iter()
+                    .any(|read_range| holds_key_in(&committed_txn.write_keys, read_range))
+                {
+                    return true;
                 }
             }
         }
 
         false
     }
+}
+
+/// Whether `read_keys` and `write_keys` share a key. The smaller set is walked and
+/// the larger one is searched.
+fn shares_key(read_keys: &HashSet<Bytes>, write_keys: &BTreeSet<Bytes>) -> bool {
+    if read_keys.len() <= write_keys.len() {
+        read_keys.iter().any(|key| write_keys.contains(key))
+    } else {
+        write_keys.iter().any(|key| read_keys.contains(key))
+    }
+}
+
+/// Whether `range` holds a key of `keys`. Only the first key at or after the start of
+/// `range` can be in it: when that key is past the end, every later key is too. So the
+/// check is one seek, not a walk of every key.
+fn holds_key_in(keys: &BTreeSet<Bytes>, range: &BytesRange) -> bool {
+    let first = match range.start_bound() {
+        Bound::Unbounded => keys.first(),
+        start => keys.range::<Bytes, _>((start, Bound::Unbounded)).next(),
+    };
+    first.is_some_and(|key| range.contains(key))
 }
 
 #[cfg(test)]
@@ -413,6 +432,41 @@ mod tests {
         let status_reporter = DbStatusManager::new(0);
         let oracle = Arc::new(DbOracle::new(0, 0, 0, Arc::new(status_reporter)));
         TransactionManager::new(oracle, db_rand)
+    }
+
+    /// The seek in `holds_key_in` answers as a walk of every key does, for every bound
+    /// shape: included, excluded and unbounded ends, the empty range, and bounds
+    /// before, between, on and past the keys.
+    #[test]
+    fn test_holds_key_in_matches_a_walk_of_every_key() {
+        let points = ["", "a", "aa", "b", "bb", "c", "d"].map(Bytes::from);
+        let bounds = || {
+            points
+                .iter()
+                .flat_map(|point| {
+                    [
+                        Bound::Included(point.clone()),
+                        Bound::Excluded(point.clone()),
+                    ]
+                })
+                .chain([Bound::Unbounded])
+                .collect::<Vec<_>>()
+        };
+        let key_sets = [vec![], vec!["a"], vec!["aa", "c"], vec!["", "b", "bb", "d"]];
+        for keys in key_sets {
+            let keys = keys.into_iter().map(Bytes::from).collect::<BTreeSet<_>>();
+            // `BytesRange` refuses an inverted range, so only `new_empty` builds an
+            // empty one.
+            let ranges = bounds()
+                .into_iter()
+                .flat_map(|start| bounds().into_iter().map(move |end| (start.clone(), end)))
+                .filter_map(|(start, end)| BytesRange::try_new(start, end))
+                .chain([BytesRange::new_empty()]);
+            for range in ranges {
+                let walked = keys.iter().any(|key| range.contains(key));
+                assert_eq!(holds_key_in(&keys, &range), walked, "{keys:?} in {range:?}");
+            }
+        }
     }
 
     #[test]
@@ -603,7 +657,7 @@ mod tests {
         }
 
         // Convert current transaction write keys
-        let conflict_keys: HashSet<Bytes> = case
+        let conflict_keys: BTreeSet<Bytes> = case
             .current_write_keys
             .into_iter()
             .map(Bytes::from)
@@ -919,7 +973,7 @@ mod tests {
             inner.recent_committed_txns.push_back(TransactionState {
                 started_seq: 50,
                 committed_seq: None, // This should not happen in practice but let's test
-                write_keys: HashSet::new(),
+                write_keys: BTreeSet::new(),
                 read_keys: HashSet::new(),
                 read_ranges: Vec::new(),
             });
@@ -1403,7 +1457,10 @@ mod tests {
                         }
 
                         // Direct read-write conflict on keys
-                        let direct_conflict = !txn.read_keys.is_disjoint(&committed.write_keys);
+                        let direct_conflict = committed
+                            .write_keys
+                            .iter()
+                            .any(|key| txn.read_keys.contains(key));
 
                         // Phantom conflict via range containment
                         let mut phantom_conflict = false;
